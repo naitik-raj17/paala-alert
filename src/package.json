@@ -1,0 +1,7 @@
+{
+  "name": "paala-alert-functions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lambda handlers. AWS SDK v3 is provided by the Lambda Node.js runtime."
+}

@@ -1,0 +1,132 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Paala Alert - Hindi voice frost alerts for farmers via Telegram
+
+Parameters:
+  TelegramToken: {Type: String, NoEcho: true}
+  WebhookSecret: {Type: String, NoEcho: true, AllowedPattern: '^[A-Za-z0-9_-]{16,256}$'}
+  AdminKey:      {Type: String, NoEcho: true, MinLength: 12}
+  PollyRegion:   {Type: String, Default: ''}
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    Timeout: 60
+    MemorySize: 256
+    Environment:
+      Variables:
+        FARMERS_TABLE: !Ref FarmersTable
+        ALERTS_TABLE: !Ref AlertsTable
+        FORECASTS_TABLE: !Ref ForecastsTable
+        AUDIO_BUCKET: !Ref AudioBucket
+        TELEGRAM_TOKEN: !Ref TelegramToken
+        WEBHOOK_SECRET: !Ref WebhookSecret
+        ADMIN_KEY: !Ref AdminKey
+        POLLY_REGION: !Ref PollyRegion
+
+Resources:
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type, x-admin-key]
+
+  FarmersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: chatId, AttributeType: S}]
+      KeySchema: [{AttributeName: chatId, KeyType: HASH}]
+
+  AlertsTable:      # one row per farmer per grid per night
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: alertKey, AttributeType: S}   # "<gridId>#<date>"
+        - {AttributeName: chatId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: alertKey, KeyType: HASH}
+        - {AttributeName: chatId, KeyType: RANGE}
+
+  ForecastsTable:   # one row per grid per night
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: gridId, AttributeType: S}
+        - {AttributeName: date, AttributeType: S}
+      KeySchema:
+        - {AttributeName: gridId, KeyType: HASH}
+        - {AttributeName: date, KeyType: RANGE}
+
+  AudioBucket:      # one MP3 per grid per night; private, auto-expires
+    Type: AWS::S3::Bucket
+    Properties:
+      LifecycleConfiguration:
+        Rules: [{Id: expire-audio, Status: Enabled, ExpirationInDays: 30}]
+
+  TelegramFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: telegram.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref FarmersTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref AlertsTable}
+      Events:
+        Hook:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /telegram, Method: POST}
+
+  FrostCheckFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: frostCheck.handler
+      Timeout: 300
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref FarmersTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref AlertsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ForecastsTable}
+        - S3CrudPolicy: {BucketName: !Ref AudioBucket}
+        - Version: '2012-10-17'
+          Statement:
+            - {Effect: Allow, Action: polly:SynthesizeSpeech, Resource: '*'}
+      Events:
+        Evening:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(30 17 * * ? *)
+            ScheduleExpressionTimezone: Asia/Kolkata
+
+  ApiFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: api.handler
+      Timeout: 29
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref FarmersTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref AlertsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ForecastsTable}
+        - S3CrudPolicy: {BucketName: !Ref AudioBucket}
+        - Version: '2012-10-17'
+          Statement:
+            - {Effect: Allow, Action: polly:SynthesizeSpeech, Resource: '*'}
+      Events:
+        Dashboard:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /dashboard, Method: GET}
+        Simulate:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /simulate, Method: POST}
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  AudioBucketName:
+    Value: !Ref AudioBucket
