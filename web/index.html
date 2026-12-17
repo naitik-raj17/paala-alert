@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paala Alert · Organiser dashboard</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<style>
+  :root { --bg:#f6f7f4; --card:#fff; --ink:#1d2320; --muted:#68716c; --line:#e3e6e1;
+          --safe:#2f8a4c; --risk:#c98a00; --severe:#c23b32; --accent:#1f5fae; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:20px 24px 8px; display:flex; flex-wrap:wrap; gap:12px; align-items:baseline; justify-content:space-between; }
+  h1 { margin:0; font-size:22px; } h1 small { font-weight:400; color:var(--muted); font-size:14px; margin-left:6px; }
+  main { padding:8px 24px 32px; display:grid; gap:16px; max-width:1200px; margin:auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .settings { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .settings input { flex:1 1 260px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  button { font:inherit; padding:8px 14px; border-radius:6px; border:1px solid var(--accent); background:var(--accent); color:#fff; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--accent); }
+  button:disabled { opacity:.5; cursor:wait; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; }
+  .stat b { display:block; font-size:28px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); }
+  th { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
+  td.num, th.num { text-align:right; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; color:#fff; }
+  .SAFE { background:var(--safe); } .RISK { background:var(--risk); } .SEVERE { background:var(--severe); } .NONE { background:#9aa29d; }
+  .demo { font-size:11px; color:var(--muted); margin-left:4px; }
+  #map { height:340px; border-radius:8px; }
+  #status { color:var(--muted); font-size:13px; }
+  .err { color:var(--severe); }
+  .wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>पाला अलर्ट <small>Paala Alert · organiser dashboard</small></h1>
+  <span id="status">Not connected</span>
+</header>
+<main>
+  <section class="card settings" aria-label="Connection">
+    <input id="api" placeholder="API URL, e.g. https://abc123.execute-api.ap-south-1.amazonaws.com" autocomplete="off">
+    <input id="key" type="password" placeholder="Admin key" autocomplete="off">
+    <button id="save">Connect</button>
+  </section>
+
+  <section class="card stats" aria-label="Tonight">
+    <div class="stat"><b id="sFarmers">–</b><span>farmers joined</span></div>
+    <div class="stat"><b id="sAreas">–</b><span>areas (~11 km grid)</span></div>
+    <div class="stat"><b id="sAtRisk">–</b><span>areas at risk tonight</span></div>
+    <div class="stat"><b id="sSent">–</b><span>voice alerts sent</span></div>
+    <div class="stat"><b id="sConf">–</b><span>tapped “समझ गया”</span></div>
+  </section>
+
+  <section class="card wrap">
+    <table>
+      <thead><tr><th>Area</th><th class="num">Farmers</th><th class="num">Tonight min</th><th>Risk</th>
+        <th class="num">Sent</th><th class="num">Got it</th><th></th></tr></thead>
+      <tbody id="rows"><tr><td colspan="7">Paste the API URL and admin key above, then press Connect.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card"><div id="map"></div></section>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+// Set DEFAULT_API after `sam deploy` so the page works without pasting the URL.
+const DEFAULT_API = '';
+const $ = id => document.getElementById(id);
+const api = () => (localStorage.getItem('apiUrl') || DEFAULT_API).replace(/\/$/, '');
+const key = () => localStorage.getItem('adminKey') || '';
+$('api').value = api(); $('key').value = key();
+
+const call = async (path, opts = {}) => {
+  const r = await fetch(api() + path, { ...opts,
+    headers: { 'content-type': 'application/json', 'x-admin-key': key() } });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+  return body;
+};
+
+let map, layer;
+function drawMap(grids) {
+  if (!window.L) return;
+  if (!map) {
+    map = L.map('map').setView([26.5, 80.5], 5);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      { maxZoom: 12, attribution: '&copy; OpenStreetMap' }).addTo(map);
+    layer = L.layerGroup().addTo(map);
+  }
+  layer.clearLayers();
+  const colors = { SAFE: '#2f8a4c', RISK: '#c98a00', SEVERE: '#c23b32' };
+  const pts = [];
+  for (const g of grids) {
+    if (g.lat == null) continue;
+    const [la, lo] = g.gridId.split('_').map(Number); // grid centre, not a farmer's exact spot
+    pts.push([la, lo]);
+    L.circleMarker([la, lo], { radius: 7 + Math.min(g.farmers, 10), color: '#fff', weight: 2,
+      fillColor: colors[g.risk] || '#9aa29d', fillOpacity: .9 })
+      .bindTooltip(`${g.gridId} · ${g.farmers} farmer(s) · ${g.risk || 'not checked'}`).addTo(layer);
+  }
+  if (pts.length && !map._fitted) { map.fitBounds(pts, { padding: [40, 40], maxZoom: 9 }); map._fitted = true; }
+}
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+
+async function refresh() {
+  if (!api() || !key()) return;
+  try {
+    const { date, grids } = await call('/dashboard');
+    const sum = k => grids.reduce((s, g) => s + (g[k] || 0), 0);
+    $('sFarmers').textContent = sum('farmers');
+    $('sAreas').textContent = grids.length;
+    $('sAtRisk').textContent = grids.filter(g => g.risk === 'RISK' || g.risk === 'SEVERE').length;
+    $('sSent').textContent = sum('sent');
+    $('sConf').textContent = sum('confirmed');
+    $('rows').innerHTML = grids.length ? grids.map(g => `<tr>
+      <td>${esc(g.gridId)}</td>
+      <td class="num">${g.farmers}</td>
+      <td class="num">${g.minTemp == null ? '–' : Number(g.minTemp).toFixed(1) + ' °C'}</td>
+      <td><span class="badge ${g.risk || 'NONE'}">${g.risk ? ({SAFE:'Safe',RISK:'Risk',SEVERE:'Severe'})[g.risk] : 'Not checked'}</span>${g.demo ? '<span class="demo">demo</span>' : ''}</td>
+      <td class="num">${g.sent}${g.failed ? ` <span class="err">(${g.failed} failed)</span>` : ''}</td>
+      <td class="num">${g.confirmed}</td>
+      <td><button class="ghost" data-grid="${esc(g.gridId)}">Simulate frost</button></td>
+    </tr>`).join('') : '<tr><td colspan="7">No farmers yet. Send /start to the bot and share a location.</td></tr>';
+    $('status').textContent = `Tonight ${date} · updated ${new Date().toLocaleTimeString()}`;
+    $('status').classList.remove('err');
+    drawMap(grids);
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+    $('status').classList.add('err');
+  }
+}
+
+$('rows').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-grid]');
+  if (!b) return;
+  b.disabled = true; b.textContent = 'Sending…';
+  try {
+    const r = await call('/simulate', { method: 'POST', body: JSON.stringify({ gridId: b.dataset.grid, minTemp: 1 }) });
+    b.textContent = r.sent ? `Sent ${r.sent}` : (r.skipped ? 'Already sent tonight' : 'Nothing sent');
+  } catch (err) { b.textContent = 'Failed: ' + err.message; }
+  setTimeout(refresh, 800);
+});
+
+$('save').onclick = () => {
+  localStorage.setItem('apiUrl', $('api').value.trim());
+  localStorage.setItem('adminKey', $('key').value.trim());
+  refresh();
+};
+setInterval(refresh, 10000); refresh();
+</script>
+</body>
+</html>
